@@ -1,9 +1,10 @@
 """Backend for the T3 Code panel.
 
-There is no loop or timer here: every function runs only when the open panel asks
-for something. Chats on this device are read over T3's local HTTP interface with a
-read-only pass, and a message is sent by running the `t3` command once. Chats on
-linked machines and answers to questions go through machines.py.
+Nothing here repeats on a timer. While the panel is open, T3 reports changes over its
+live channel (live.py) and only then is anything read again. Chats on this device are
+read over T3's local HTTP interface with a read-only pass, and a message is sent by
+running the `t3` command once. Chats on linked machines and answers to questions go
+through machines.py.
 """
 import asyncio
 import glob
@@ -19,6 +20,7 @@ import urllib.request
 import decky
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import live  # noqa: E402
 import machines  # noqa: E402
 
 HOME = decky.DECKY_USER_HOME
@@ -27,6 +29,8 @@ CONFIG = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "session.json")
 PROTOCOL = {"x-t3-orchestration-protocol": "2"}
 MAX_MESSAGES = 30
 MAX_CHARS = 4000
+MAX_FOLLOWED = 8
+ACTIVE = ("running", "starting", "preparing", "queued", "waiting")
 ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_-]{7,119}$")
 
 
@@ -204,9 +208,183 @@ def valid(*ids: str) -> None:
         raise PanelError("That chat can't be opened.")
 
 
+async def open_feeds() -> live.Feeds:
+    token = load_config().get("token") or await new_token()
+    for attempt in (1, 2):
+        try:
+            return await live.Feeds.connect(origin(), token)
+        except live.Refused as e:
+            if e.status == 401 and attempt == 1:
+                token = await new_token()
+                continue
+            raise PanelError("This T3 Code version isn't supported yet.") from e
+        except OSError as e:
+            raise PanelError("T3 Code isn't answering.") from e
+
+
+class Latest:
+    """Runs a job when something changed. Changes during a run lead to one more run, not a queue."""
+
+    def __init__(self, job):
+        self.job, self.task, self.again = job, None, False
+
+    def poke(self) -> None:
+        if self.task and not self.task.done():
+            self.again = True
+        else:
+            self.task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while True:
+            self.again = False
+            try:
+                await self.job()
+            except Exception:
+                decky.logger.exception("an update failed")
+            if not self.again:
+                return
+
+    def stop(self) -> None:
+        self.again = False
+        if self.task:
+            self.task.cancel()
+
+
+class Watch:
+    """Everything that is live while the panel is open. Closing the panel ends all of it."""
+
+    def __init__(self, plugin: "Plugin"):
+        self.plugin = plugin
+        self.feeds: live.Feeds | None = None
+        self.opened: tuple[str, str] | None = None
+        self.rows: dict[str, list[dict]] = {}
+        self.names: dict[str, str] = {}
+        self.followed: dict[tuple[str, str], str] = {}
+        self.ended: dict[tuple[str, str], int] = {}
+        self.machines: dict[str, Latest] = {}
+        self.here = Latest(self._read_here)
+        self.others = Latest(self._read_others)
+        self.task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        self.others.poke()
+        try:
+            self.feeds = await open_feeds()
+            # Every message, the first one included, means "the list is different now".
+            self.feeds.subscribe("orchestration.subscribeShell", {"omitIdleSubagents": True, "omitOlderSettled": True},
+                                 lambda values: self.here.poke(), lambda end: self.feeds.close())
+            self.follow()
+            await self.feeds.run()
+            error = "Live updates stopped. Press Refresh."
+        except PanelError as e:
+            error = str(e)
+        except Exception:
+            decky.logger.exception("the live channel failed")
+            error = "Live updates stopped. Press Refresh."
+        finally:
+            if self.feeds:
+                self.feeds.close()
+                self.feeds = None
+        self.here.stop()
+        await decky.emit("here", {"ok": False, "error": error})
+
+    async def _read_here(self) -> None:
+        await decky.emit("here", await self.plugin.threads())
+
+    async def _read_others(self) -> None:
+        result = await self.plugin.other_machines()
+        if result["ok"]:
+            for machine in result["data"]["machines"]:
+                self.names[machine["id"]] = machine["name"]
+                self.rows[machine["id"]] = machine["threads"]
+            self.follow()
+        await decky.emit("others", result)
+
+    def refresh(self, machine: str) -> None:
+        if machine not in self.names:
+            return
+        if machine not in self.machines:
+            async def read_one():
+                found = await self.plugin._machine({"environmentId": machine, "label": self.names[machine], "status": "reachable"})
+                self.rows[machine] = found["threads"]
+                self.follow()
+                await decky.emit("machine", found)
+            self.machines[machine] = Latest(read_one)
+        self.machines[machine].poke()
+
+    def follow(self) -> None:
+        """Follow the chat on screen and those at work or waiting. Finished chats have nothing to report."""
+        if not self.feeds:
+            return
+        wanted = [self.opened] if self.opened else []
+        wanted += [(m, t["id"]) for m, rows in self.rows.items() for t in rows if t["state"] in ("working", "needs-you")]
+        wanted = [k for k in dict.fromkeys(wanted) if self.ended.get(k, 0) < 2][:MAX_FOLLOWED]
+        for key in [k for k in self.followed if k not in wanted]:
+            self.feeds.stop(self.followed.pop(key))
+        for key in wanted:
+            if key not in self.followed:
+                self.followed[key] = self.feeds.subscribe(
+                    "peerLinks.subscribeThread",
+                    {"environmentId": key[0], "threadId": key[1], "acceptCompactTurnItems": True,
+                     "acceptDedupedBodies": True, "acceptCompactItemBodies": True},
+                    lambda values, key=key: self._changed(key, values), lambda end, key=key: self._ended(key))
+
+    def _changed(self, key: tuple[str, str], values: list[dict]) -> None:
+        listed = talk = False
+        for value in values:
+            if value.get("kind") == "snapshot":
+                # It may have finished between reading the list and following it.
+                row = next((t for t in self.rows.get(key[0], []) if t["id"] == key[1]), None)
+                at_work = any(r.get("status") in ACTIVE for r in value["projection"].get("runs", []))
+                listed |= bool(row) and (row["state"] == "working") != at_work
+            elif value.get("kind") == "event":
+                event = value["event"]
+                kind = event.get("type", "")
+                listed |= kind.startswith(("run.", "runtime-request.", "thread."))
+                # While a reply is being written, wait for the finished text.
+                talk |= kind == "message.updated" and not event.get("payload", {}).get("streaming")
+        if listed:
+            self.refresh(key[0])
+        if (listed or talk) and key == self.opened:
+            asyncio.ensure_future(decky.emit("chat_changed", *key))
+
+    def _ended(self, key: tuple[str, str]) -> None:
+        """T3 lost that machine. Look once more, then leave it until the panel is opened again."""
+        self.followed.pop(key, None)
+        self.ended[key] = self.ended.get(key, 0) + 1
+        self.refresh(key[0])
+
+    def stop(self) -> None:
+        for job in (self.here, self.others, *self.machines.values()):
+            job.stop()
+        self.task.cancel()
+
+
 class Plugin:
     client: machines.Client | None = None
     signing_in: asyncio.Task | None = None
+    watching: Watch | None = None
+
+    async def watch(self):
+        """The panel opened. From here on, changes arrive as events."""
+        await self.unwatch()
+        self.watching = Watch(self)
+
+    async def unwatch(self):
+        """The panel closed."""
+        if self.watching:
+            self.watching.stop()
+            self.watching = None
+
+    async def look_at(self, machine: str, thread_id: str):
+        """Follow the chat on screen. Chats on this device are already covered by the list."""
+        if self.watching and (not machine or (ID.match(machine) and ID.match(thread_id))):
+            self.watching.opened = (machine, thread_id) if machine else None
+            self.watching.follow()
+
+    def _moved(self, machine: str) -> None:
+        if self.watching and machine:
+            self.watching.refresh(machine)
 
     async def _tool(self, name: str, machine: str = "", **arguments):
         token = load_config().get("machines")
@@ -239,19 +417,19 @@ class Plugin:
         if not load_config().get("machines"):
             return {"connected": False, "machines": []}
         links = (await self._tool("t3_environment_links")).get("links", [])
+        return {"connected": True, "machines": list(await asyncio.gather(*(self._machine(link) for link in links)))}
 
-        async def one(link: dict) -> dict:
-            result = {"id": link["environmentId"], "name": link.get("label") or "Machine", "threads": [], "error": ""}
-            if link.get("status") != "reachable":
-                result["error"] = "Not answering. It may be asleep or off."
-                return result
-            try:
-                page = await self._tool("t3_thread_list", result["id"], allProjects=True, settled=False, limit=40)
-                result["threads"] = in_order([machines.row(t) for t in page.get("threads", []) if t.get("relationshipToParent") != "subagent"])
-            except PanelError as e:
-                result["error"] = str(e)
+    async def _machine(self, link: dict) -> dict:
+        result = {"id": link["environmentId"], "name": link.get("label") or "Machine", "threads": [], "error": ""}
+        if link.get("status") != "reachable":
+            result["error"] = "Not answering. It may be asleep or off."
             return result
-        return {"connected": True, "machines": list(await asyncio.gather(*(one(link) for link in links)))}
+        try:
+            page = await self._tool("t3_thread_list", result["id"], allProjects=True, settled=False, limit=40)
+            result["threads"] = in_order([machines.row(t) for t in page.get("threads", []) if t.get("relationshipToParent") != "subagent"])
+        except PanelError as e:
+            result["error"] = str(e)
+        return result
 
     @answers
     async def thread(self, machine: str, thread_id: str):
@@ -268,6 +446,7 @@ class Plugin:
             raise PanelError("There's nothing to send.")
         if machine:
             await self._tool("t3_thread_send", machine, threadId=thread_id, message=text.strip(), mode="queue")
+            self._moved(machine)
         else:
             await run_t3("thread", "send", thread_id, "-", stdin=text.strip())
 
@@ -285,6 +464,7 @@ class Plugin:
     async def answer(self, machine: str, thread_id: str, request_id: str, replies: dict):
         valid(thread_id, *([machine] if machine else []))
         await self._tool("t3_pending_request", machine, action="respond", threadId=thread_id, requestId=request_id, answers=replies)
+        self._moved(machine)
 
     @answers
     async def connect_machines(self):
@@ -308,6 +488,8 @@ class Plugin:
                 config["machines"] = token
                 save_config(config)
             await decky.emit("machines_connected", bool(token))
+            if token and self.watching:
+                self.watching.others.poke()
         self.signing_in = asyncio.create_task(wait())
         return url
 
@@ -333,6 +515,7 @@ class Plugin:
         return url
 
     async def _unload(self):
+        await self.unwatch()
         if self.signing_in:
             self.signing_in.cancel()
 

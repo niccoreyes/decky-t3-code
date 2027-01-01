@@ -17,8 +17,9 @@ interface Asked { requestId: string; questions: Question[] }
 /** machine is "" for this device. */
 interface Opened { machine: string; machineName: string; thread: Thread }
 
-const getThreads = callable<[], Answer<Thread[]>>("threads");
-const getOthers = callable<[], Answer<Others>>("other_machines");
+const watch = callable<[], void>("watch");
+const unwatch = callable<[], void>("unwatch");
+const lookAt = callable<[machine: string, id: string], void>("look_at");
 const getThread = callable<[machine: string, id: string], Answer<Conversation>>("thread");
 const sendMessage = callable<[machine: string, id: string, text: string], Answer<null>>("send");
 const getQuestion = callable<[machine: string, id: string], Answer<Asked | null>>("question");
@@ -28,8 +29,6 @@ const getFullAppUrl = callable<[machine: string, id: string, fresh: boolean], An
 
 const LABEL: Record<State, string> = { "needs-you": "Needs you", working: "Working", failed: "Failed", done: "Done" };
 const COLOR: Record<State, string> = { "needs-you": "#ffc82c", working: "#59bf40", failed: "#ff6b6b", done: "#8b929a" };
-const HERE_MS = 5000;
-const OTHERS_MS = 20000;
 const NOT_ANSWERING = "The plugin isn't answering.";
 
 function ago(iso: string): string {
@@ -55,21 +54,14 @@ function nested(threads: Thread[]): Thread[] {
   return out;
 }
 
-/** Runs while `on` is true, and not at all otherwise. The next run starts only after the previous one ended. */
-function usePolling(on: boolean, every: number, key: string, run: (current: () => boolean) => Promise<void>, failed: () => void) {
-  const latest = useRef(run);
-  latest.current = run;
+/** Calls `handler` for each of the backend's events while the component is shown. */
+function useEvent<A extends unknown[]>(name: string, handler: (...args: A) => void) {
+  const latest = useRef(handler);
+  latest.current = handler;
   useEffect(() => {
-    if (!on) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const tick = async () => {
-      try { await latest.current(() => active); } catch { if (active) failed(); }
-      if (active) timer = setTimeout(tick, every);
-    };
-    tick();
-    return () => { active = false; clearTimeout(timer); };
-  }, [on, every, key]);
+    const listener = addEventListener<A>(name, (...args) => latest.current(...args));
+    return () => removeEventListener(name, listener);
+  }, [name]);
 }
 
 async function openPage(getUrl: () => Promise<Answer<string>>, onError: (text: string) => void) {
@@ -95,23 +87,37 @@ function Content() {
   const [othersError, setOthersError] = useState("");
   const [showSettled, setShowSettled] = useState(false);
 
-  usePolling(visible, HERE_MS, "", async (current) => {
-    const list = await getThreads();
-    if (!current()) return;
+  useEvent<[Answer<Thread[]>]>("here", (list) => {
     if (!list.ok) return setError(list.error);
     memory.here = list.data;
     setHere(list.data);
     setError("");
-  }, () => setError(NOT_ANSWERING));
-
-  usePolling(visible, OTHERS_MS, "", async (current) => {
-    const list = await getOthers();
-    if (!current()) return;
+  });
+  const keepOthers = (next: Others | null) => { memory.others = next; setOthers(next); };
+  useEvent<[Answer<Others>]>("others", (list) => {
     if (!list.ok) return setOthersError(list.error);
-    memory.others = list.data;
-    setOthers(list.data);
+    keepOthers(list.data);
     setOthersError("");
-  }, () => setOthersError(NOT_ANSWERING));
+  });
+  useEvent<[Machine]>("machine", (one) => {
+    const now = memory.others;
+    if (now) keepOthers({ ...now, machines: now.machines.map((m) => (m.id === one.id ? one : m)) });
+  });
+
+  const opened = useRef(open);
+  opened.current = open;
+  const start = () => watch()
+    .then(() => opened.current && lookAt(opened.current.machine, opened.current.thread.id))
+    .catch(() => setError(NOT_ANSWERING));
+  // Live while the panel is on screen, and not at all otherwise.
+  useEffect(() => {
+    if (!visible) return;
+    start();
+    return () => { unwatch().catch(() => {}); };
+  }, [visible]);
+  useEffect(() => {
+    if (visible) lookAt(open?.machine ?? "", open?.thread.id ?? "").catch(() => {});
+  }, [open?.machine, open?.thread.id]);
 
   const select = (next: Opened | null) => { memory.open = next; setOpen(next); };
 
@@ -174,6 +180,11 @@ function Content() {
           )}
         </PanelSection>
       )}
+      <PanelSection>
+        <PanelSectionRow>
+          <ButtonItem layout="below" description="Only needed for a new chat on another machine, or after a lost connection." onClick={start}>Refresh</ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
       <PanelSection title="Full app">
         <PanelSectionRow><ButtonItem layout="below" onClick={() => openPage(() => getFullAppUrl("", "", false), setError)}>Open T3 Code</ButtonItem></PanelSectionRow>
         <PanelSectionRow>
@@ -196,12 +207,12 @@ function Chat({ visible, opened, parent, sideChats, onOpen, onBack }: ChatProps)
   const [error, setError] = useState("");
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
-  const loaded = useRef("");
-  const version = `${thread.updatedAt}/${thread.state}`;
+  const shown = useRef(true);
+  const reading = useRef(false);
+  const again = useRef(false);
+  const current = () => shown.current;
 
-  const load = async (current: () => boolean) => {
-    // On this device the list says when a chat changed. Other machines' lists are older, so those are always read.
-    if (!machine && loaded.current === version) return;
+  const read = async () => {
     const next = await getThread(machine, thread.id);
     if (!current()) return;
     if (!next.ok) return setError(next.error);
@@ -217,9 +228,29 @@ function Chat({ visible, opened, parent, sideChats, onOpen, onBack }: ChatProps)
       if (question.ok) setAsked((old) => (old && old.requestId === question.data?.requestId ? old : question.data));
       setNeedsApproval(question.ok && question.data === null);
     }
-    loaded.current = version;
   };
-  usePolling(visible, machine ? 10000 : HERE_MS, version, load, () => setError(NOT_ANSWERING));
+  const latest = useRef(read);
+  latest.current = read;
+  /** Changes that arrive during a read lead to one more read, not a queue. */
+  const load = async () => {
+    again.current = true;
+    if (reading.current) return;
+    reading.current = true;
+    try {
+      while (again.current && shown.current) {
+        again.current = false;
+        await latest.current();
+      }
+    } catch {
+      setError(NOT_ANSWERING);
+    } finally {
+      reading.current = false;
+    }
+  };
+  useEffect(() => { shown.current = true; return () => { shown.current = false; }; }, []);
+  // The list reports changes to chats on this device. Chats on other machines also report their own.
+  useEffect(() => { if (visible) load(); }, [visible, thread.updatedAt, thread.state]);
+  useEvent<[string, string]>("chat_changed", (where, id) => { if (visible && where === machine && id === thread.id) load(); });
 
   const during = async (action: () => Promise<Answer<null>>, after: () => void) => {
     if (busy) return;
@@ -229,8 +260,7 @@ function Chat({ visible, opened, parent, sideChats, onOpen, onBack }: ChatProps)
       const result = await action();
       if (!result.ok) return setError(result.error);
       after();
-      loaded.current = "";
-      await load(() => memory.open?.thread.id === thread.id);
+      await load();
     } catch {
       setError(NOT_ANSWERING);
     } finally {
@@ -341,6 +371,8 @@ function Bubble({ message, label }: { message: Message; label?: string }) {
 }
 
 export default definePlugin(() => {
+  // If Steam's interface restarted with the panel open, nothing may stay live in the background.
+  unwatch().catch(() => {});
   const connected = addEventListener<[boolean]>("machines_connected", (ok) => {
     toaster.toast({ title: "T3 Code", body: ok ? "Connected. Open the panel to see your other machines." : "Your other machines weren't connected." });
   });
@@ -349,6 +381,9 @@ export default definePlugin(() => {
     titleView: <div className={staticClasses.Title}>T3 Code</div>,
     content: <Content />,
     icon: <FaTerminal />,
-    onDismount: () => removeEventListener("machines_connected", connected),
+    onDismount: () => {
+      removeEventListener("machines_connected", connected);
+      unwatch().catch(() => {});
+    },
   };
 });

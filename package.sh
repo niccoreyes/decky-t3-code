@@ -9,7 +9,7 @@ import os, sys, zipfile
 name = sys.argv[1]
 os.makedirs("out", exist_ok=True)
 with zipfile.ZipFile(f"out/{name}.zip", "w", zipfile.ZIP_DEFLATED) as z:
-    for f in ("dist/index.js", "main.py", "machines.py", "plugin.json", "package.json", "README.md", "LICENSE"):
+    for f in ("dist/index.js", "main.py", "live.py", "machines.py", "plugin.json", "package.json", "README.md", "LICENSE"):
         z.write(f, f"{name}/{f}")
 P
 echo "out/$name.zip"

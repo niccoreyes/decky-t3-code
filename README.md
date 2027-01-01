@@ -14,7 +14,9 @@ Download the ZIP from [Releases](../../releases), then in Decky: Settings → De
 
 ## Resource use
 
-Nothing runs while the panel is closed: no loop, no timer and no extra program. While it is open, the panel asks the T3 server on your Deck for changes every 5 seconds, and your other machines every 20 seconds (10 for a chat you have open). The plugin never starts or stops the T3 server.
+Nothing runs while the panel is closed. While it is open, the panel holds one connection to the T3 server on your Deck, and T3 reports changes over it as they happen. Nothing is checked on a timer. The plugin never starts or stops the T3 server.
+
+On other machines, the chat you have open and up to eight chats that are working or waiting for you are live. A chat that was newly started there appears when you open the panel or press **Refresh**, because T3 has no live list for linked machines.
 
 ## Other machines
 
