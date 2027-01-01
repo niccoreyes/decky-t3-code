@@ -89,9 +89,9 @@ class Backend(unittest.TestCase):
         async def run_t3(*args, stdin=None):
             return json.dumps({"url": "http://t3/pair#token=x"})
         with mock.patch.object(self.m, "origin", lambda: "http://t3"), mock.patch.object(self.m, "run_t3", run_t3):
-            self.assertEqual(self.call("full_app_url", "abcdefgh-1", False)["data"], "http://t3/pair#token=x")
-            self.assertEqual(self.call("full_app_url", "abcdefgh-1", False)["data"], "http://t3/environment-1/abcdefgh-1")
-            self.assertEqual(self.call("full_app_url", "", False)["data"], "http://t3")
+            self.assertEqual(self.call("full_app_url", "", "abcdefgh-1", False)["data"], "http://t3/pair#token=x")
+            self.assertEqual(self.call("full_app_url", "", "abcdefgh-1", False)["data"], "http://t3/environment-1/abcdefgh-1")
+            self.assertEqual(self.call("full_app_url", "", "", False)["data"], "http://t3")
 
     def test_message_text_goes_through_stdin_not_arguments(self):
         calls = []
@@ -100,10 +100,10 @@ class Backend(unittest.TestCase):
             calls.append((args, stdin))
             return ""
         with mock.patch.object(self.m, "run_t3", run_t3):
-            self.assertTrue(self.call("send", "abcdefgh-1", " --fresh hi ")["ok"])
+            self.assertTrue(self.call("send", "", "abcdefgh-1", " --fresh hi ")["ok"])
             self.assertTrue(self.m.ID.match("mcp:98b7b46f-02e4"))
-            self.assertFalse(self.call("send", "--fresh x", "hi")["ok"])
-            self.assertFalse(self.call("send", "abcdefgh-1", "  ")["ok"])
+            self.assertFalse(self.call("send", "", "--fresh x", "hi")["ok"])
+            self.assertFalse(self.call("send", "", "abcdefgh-1", "  ")["ok"])
         self.assertEqual(calls, [(("thread", "send", "abcdefgh-1", "-"), "--fresh hi")])
 
 

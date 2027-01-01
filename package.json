@@ -1,6 +1,6 @@
 {
   "name": "decky-t3-code",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "license": "BSD-3-Clause",
   "scripts": { "build": "rollup -c", "typecheck": "tsc --noEmit", "test": "python3 -m unittest discover -s tests" },

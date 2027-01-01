@@ -1,19 +1,25 @@
 """Backend for the T3 Code panel.
 
-There is no loop, timer or child process here: every function runs only when the
-open panel asks for something. Reads use T3's local HTTP interface with a
-read-only pass; sending a message runs the `t3` command once.
+There is no loop or timer here: every function runs only when the open panel asks
+for something. Chats on this device are read over T3's local HTTP interface with a
+read-only pass, and a message is sent by running the `t3` command once. Chats on
+linked machines and answers to questions go through machines.py.
 """
 import asyncio
 import glob
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import decky
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import machines  # noqa: E402
 
 HOME = decky.DECKY_USER_HOME
 T3_HOME = os.path.join(HOME, ".t3")
@@ -144,6 +150,13 @@ def state_of(thread: dict) -> str:
     return "done"
 
 
+def in_order(rows: list[dict]) -> list[dict]:
+    rank = {"needs-you": 0, "working": 1}
+    rows.sort(key=lambda r: r["updatedAt"], reverse=True)
+    rows.sort(key=lambda r: (r["settled"], rank.get(r["state"], 2)))
+    return rows[:40]
+
+
 def summarize_threads(shell: dict) -> list[dict]:
     projects = {p["id"]: p.get("title", "") for p in shell.get("projects", [])}
     rows = []
@@ -155,11 +168,9 @@ def summarize_threads(shell: dict) -> list[dict]:
         rows.append({
             "id": t["id"], "title": t.get("title") or "Untitled", "project": projects.get(t.get("projectId"), ""),
             "state": state_of(t), "updatedAt": t.get("updatedAt", ""), "settled": bool(t.get("settledAt")),
+            "parent": (t.get("lineage") or {}).get("parentThreadId"), "side": bool((t.get("lineage") or {}).get("sideChat")),
         })
-    rank = {"needs-you": 0, "working": 1}
-    rows.sort(key=lambda r: r["updatedAt"], reverse=True)
-    rows.sort(key=lambda r: (r["settled"], rank.get(r["state"], 2)))
-    return rows[:40]
+    return in_order(rows)
 
 
 def summarize_messages(snapshot: dict) -> dict:
@@ -188,26 +199,125 @@ def answers(function):
     return wrapped
 
 
+def valid(*ids: str) -> None:
+    if not all(ID.match(i) for i in ids):
+        raise PanelError("That chat can't be opened.")
+
+
 class Plugin:
+    client: machines.Client | None = None
+    signing_in: asyncio.Task | None = None
+
+    async def _tool(self, name: str, machine: str = "", **arguments):
+        token = load_config().get("machines")
+        if not token:
+            raise PanelError("Connect your other machines first.")
+        base = origin()
+        if not self.client or (self.client.base, self.client.token) != (base, token):
+            self.client = machines.Client(base, token)
+        if machine:
+            arguments["environmentId"] = machine
+        try:
+            return await asyncio.to_thread(self.client.tool, name, **arguments)
+        except machines.SignInNeeded as e:
+            config = load_config()
+            config.pop("machines", None)
+            save_config(config)
+            raise PanelError("T3 Code ended this panel's access to your other machines. Connect again.") from e
+        except machines.ToolError as e:
+            raise PanelError(str(e)) from e
+        except (OSError, ValueError, KeyError) as e:
+            raise PanelError("That machine isn't answering.") from e
+
     @answers
     async def threads(self):
         return summarize_threads(await read("/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true"))
 
     @answers
-    async def thread(self, thread_id: str):
-        if not ID.match(thread_id):
-            raise PanelError("That thread can't be opened.")
-        return summarize_messages(await read(f"/api/orchestration/threads/{thread_id}/bounded?deferWork=true"))
+    async def other_machines(self):
+        """Every linked machine with its open chats. One that is off doesn't hold up the others."""
+        if not load_config().get("machines"):
+            return {"connected": False, "machines": []}
+        links = (await self._tool("t3_environment_links")).get("links", [])
+
+        async def one(link: dict) -> dict:
+            result = {"id": link["environmentId"], "name": link.get("label") or "Machine", "threads": [], "error": ""}
+            if link.get("status") != "reachable":
+                result["error"] = "Not answering. It may be asleep or off."
+                return result
+            try:
+                page = await self._tool("t3_thread_list", result["id"], allProjects=True, settled=False, limit=40)
+                result["threads"] = in_order([machines.row(t) for t in page.get("threads", []) if t.get("relationshipToParent") != "subagent"])
+            except PanelError as e:
+                result["error"] = str(e)
+            return result
+        return {"connected": True, "machines": list(await asyncio.gather(*(one(link) for link in links)))}
 
     @answers
-    async def send(self, thread_id: str, text: str):
-        if not ID.match(thread_id) or not text.strip():
+    async def thread(self, machine: str, thread_id: str):
+        valid(thread_id, *([machine] if machine else []))
+        if not machine:
+            return summarize_messages(await read(f"/api/orchestration/threads/{urllib.parse.quote(thread_id, safe='')}/bounded?deferWork=true"))
+        page = await self._tool("t3_thread_read", machine, threadId=thread_id, view="messages", limit=MAX_MESSAGES, maxCharsPerItem=MAX_CHARS)
+        return machines.conversation(page, MAX_MESSAGES)
+
+    @answers
+    async def send(self, machine: str, thread_id: str, text: str):
+        valid(thread_id, *([machine] if machine else []))
+        if not text.strip():
             raise PanelError("There's nothing to send.")
-        await run_t3("thread", "send", thread_id, "-", stdin=text.strip())
+        if machine:
+            await self._tool("t3_thread_send", machine, threadId=thread_id, message=text.strip(), mode="queue")
+        else:
+            await run_t3("thread", "send", thread_id, "-", stdin=text.strip())
 
     @answers
-    async def full_app_url(self, thread_id: str, fresh: bool):
+    async def question(self, machine: str, thread_id: str):
+        """What the agent is asking, or None when it waits for an approval, which only the full app can give."""
+        valid(thread_id, *([machine] if machine else []))
+        ids = (await self._tool("t3_pending_request", machine, action="list", threadId=thread_id)).get("requestIds", [])
+        if not ids:
+            return None
+        found = await self._tool("t3_pending_request", machine, action="read", threadId=thread_id, requestId=ids[0])
+        return machines.question_view(ids[0], found.get("questions", []))
+
+    @answers
+    async def answer(self, machine: str, thread_id: str, request_id: str, replies: dict):
+        valid(thread_id, *([machine] if machine else []))
+        await self._tool("t3_pending_request", machine, action="respond", threadId=thread_id, requestId=request_id, answers=replies)
+
+    @answers
+    async def connect_machines(self):
+        """Returns T3's approval page. The pass arrives when you approve it there."""
+        if self.signing_in:
+            self.signing_in.cancel()
+        sign_in = machines.SignIn(origin())
+        try:
+            url = await sign_in.begin()
+        except (OSError, ValueError, KeyError) as e:
+            raise PanelError("This T3 Code version can't connect outside apps.") from e
+
+        async def wait():
+            try:
+                token = await sign_in.finish()
+            except (OSError, ValueError, KeyError):
+                decky.logger.error("sign-in failed")
+                token = None
+            if token:
+                config = load_config()
+                config["machines"] = token
+                save_config(config)
+            await decky.emit("machines_connected", bool(token))
+        self.signing_in = asyncio.create_task(wait())
+        return url
+
+    @answers
+    async def full_app_url(self, machine: str, thread_id: str, fresh: bool):
         """First use signs Steam's browser in with a one-time link; later uses go straight to the chat."""
+        if machine:
+            valid(machine, thread_id)
+            # T3's hosted page reaches every machine, whatever network it is on.
+            return f"https://app.t3.codes/threads/{machine}/{urllib.parse.quote(thread_id, safe='')}"
         base = origin()
         config = load_config()
         if config.get("paired") == base and not fresh:
@@ -222,7 +332,17 @@ class Plugin:
         save_config(config)
         return url
 
+    async def _unload(self):
+        if self.signing_in:
+            self.signing_in.cancel()
+
     async def _uninstall(self):
+        token = load_config().get("machines")
+        if token:
+            try:
+                await asyncio.to_thread(machines.post, origin() + "/oauth/mcp/revoke", None, {"token": token})
+            except (PanelError, OSError):
+                pass
         session = load_config().get("session")
         if session:
             try:
