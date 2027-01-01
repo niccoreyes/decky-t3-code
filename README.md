@@ -6,6 +6,10 @@ Check and answer your [T3 Code](https://t3.codes) chats from the Steam Deck's Qu
 - Open a chat to see the latest messages and reply.
 - **Open T3 Code** shows the full app in Steam's own browser.
 
+## Install
+
+Download the ZIP from [Releases](../../releases), then in Decky: Settings → Developer → Install plugin from ZIP. Current versions are pre-releases.
+
 ## Resource use
 
 Nothing runs while the panel is closed: no loop, no timer and no extra program. While it is open, the panel asks the T3 server on your Deck for changes every 5 seconds. The plugin never starts or stops the T3 server.
