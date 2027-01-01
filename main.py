@@ -21,7 +21,7 @@ CONFIG = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "session.json")
 PROTOCOL = {"x-t3-orchestration-protocol": "2"}
 MAX_MESSAGES = 30
 MAX_CHARS = 4000
-ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$")
+ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_-]{7,119}$")
 
 
 class PanelError(Exception):

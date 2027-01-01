@@ -101,6 +101,7 @@ class Backend(unittest.TestCase):
             return ""
         with mock.patch.object(self.m, "run_t3", run_t3):
             self.assertTrue(self.call("send", "abcdefgh-1", " --fresh hi ")["ok"])
+            self.assertTrue(self.m.ID.match("mcp:98b7b46f-02e4"))
             self.assertFalse(self.call("send", "--fresh x", "hi")["ok"])
             self.assertFalse(self.call("send", "abcdefgh-1", "  ")["ok"])
         self.assertEqual(calls, [(("thread", "send", "abcdefgh-1", "-"), "--fresh hi")])
