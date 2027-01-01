@@ -81,6 +81,18 @@ class Backend(unittest.TestCase):
         self.assertEqual(seen, ["old", "new"])
         self.assertEqual(os.stat(self.m.CONFIG).st_mode & 0o777, 0o600)
 
+    def test_full_app_opens_the_chat_once_paired(self):
+        os.makedirs(os.path.join(self.dir.name, ".t3", "userdata"))
+        with open(os.path.join(self.dir.name, ".t3", "userdata", "environment-id"), "w") as f:
+            f.write("environment-1")
+
+        async def run_t3(*args, stdin=None):
+            return json.dumps({"url": "http://t3/pair#token=x"})
+        with mock.patch.object(self.m, "origin", lambda: "http://t3"), mock.patch.object(self.m, "run_t3", run_t3):
+            self.assertEqual(self.call("full_app_url", "abcdefgh-1", False)["data"], "http://t3/pair#token=x")
+            self.assertEqual(self.call("full_app_url", "abcdefgh-1", False)["data"], "http://t3/environment-1/abcdefgh-1")
+            self.assertEqual(self.call("full_app_url", "", False)["data"], "http://t3")
+
     def test_message_text_goes_through_stdin_not_arguments(self):
         calls = []
 

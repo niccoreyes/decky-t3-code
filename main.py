@@ -125,6 +125,15 @@ async def read(path: str):
             raise PanelError("T3 Code isn't answering.") from e
 
 
+def thread_page(thread_id: str) -> str:
+    try:
+        with open(os.path.join(T3_HOME, "userdata", "environment-id"), encoding="utf-8") as f:
+            environment = f.read().strip()
+    except OSError:
+        return ""
+    return f"/{environment}/{thread_id}" if ID.match(environment) and ID.match(thread_id) else ""
+
+
 def state_of(thread: dict) -> str:
     if thread.get("pendingRuntimeRequest") or thread.get("hasActionableProposedPlan") or thread.get("status") == "waiting":
         return "needs-you"
@@ -197,12 +206,12 @@ class Plugin:
         await run_t3("thread", "send", thread_id, "-", stdin=text.strip())
 
     @answers
-    async def full_app_url(self, fresh: bool):
-        """First use signs Steam's browser in with a one-time link; later uses open the page directly."""
+    async def full_app_url(self, thread_id: str, fresh: bool):
+        """First use signs Steam's browser in with a one-time link; later uses go straight to the chat."""
         base = origin()
         config = load_config()
         if config.get("paired") == base and not fresh:
-            return base
+            return base + thread_page(thread_id)
         made = json.loads(await run_t3("auth", "pairing", "create", "--ttl", "5m", "--label", "Steam browser",
                                        "--base-url", base, "--json"))
         url = next((v for v in made.values() if isinstance(v, str) and v.startswith(base + "/pair")), None)

@@ -12,7 +12,7 @@ interface Conversation { title: string; messages: Message[] }
 const getThreads = callable<[], Answer<Thread[]>>("threads");
 const getThread = callable<[id: string], Answer<Conversation>>("thread");
 const sendMessage = callable<[id: string, text: string], Answer<null>>("send");
-const getFullAppUrl = callable<[fresh: boolean], Answer<string>>("full_app_url");
+const getFullAppUrl = callable<[threadId: string, fresh: boolean], Answer<string>>("full_app_url");
 
 const LABEL: Record<State, string> = { "needs-you": "Needs you", working: "Working", failed: "Failed", done: "Done" };
 const COLOR: Record<State, string> = { "needs-you": "#ffc82c", working: "#59bf40", failed: "#ff6b6b", done: "#8b929a" };
@@ -27,8 +27,8 @@ function ago(iso: string): string {
   return `${Math.floor(minutes / 1440)} d ago`;
 }
 
-async function openFullApp(fresh: boolean, onError: (text: string) => void) {
-  const url = await getFullAppUrl(fresh);
+async function openFullApp(threadId: string, fresh: boolean, onError: (text: string) => void) {
+  const url = await getFullAppUrl(threadId, fresh);
   if (!url.ok) return onError(url.error);
   Navigation.CloseSideMenus();
   Navigation.NavigateToExternalWeb(url.data);
@@ -119,6 +119,7 @@ function Content() {
         <PanelSectionRow>
           <ButtonItem layout="below" disabled={sending || !draft.trim()} onClick={send}>{sending ? "Sending…" : "Send"}</ButtonItem>
         </PanelSectionRow>
+        <PanelSectionRow><ButtonItem layout="below" onClick={() => openFullApp(open.id, false, setError)}>Open in full app</ButtonItem></PanelSectionRow>
         {talk && [...talk.messages].reverse().slice(1).map((m) => <Bubble key={m.id} message={m} />)}
       </PanelSection>
     );
@@ -143,9 +144,9 @@ function Content() {
         {showSettled && settled.map((t) => <Row key={t.id} thread={t} onOpen={select} />)}
       </PanelSection>
       <PanelSection title="Full app">
-        <PanelSectionRow><ButtonItem layout="below" onClick={() => openFullApp(false, setError)}>Open T3 Code</ButtonItem></PanelSectionRow>
+        <PanelSectionRow><ButtonItem layout="below" onClick={() => openFullApp("", false, setError)}>Open T3 Code</ButtonItem></PanelSectionRow>
         <PanelSectionRow>
-          <ButtonItem layout="below" description="Use this if the full app asks you to pair." onClick={() => openFullApp(true, setError)}>
+          <ButtonItem layout="below" description="Use this if the full app asks you to pair." onClick={() => openFullApp("", true, setError)}>
             Sign in again
           </ButtonItem>
         </PanelSectionRow>
