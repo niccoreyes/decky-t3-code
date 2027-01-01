@@ -1,0 +1,11 @@
+{
+  "name": "T3 Code",
+  "author": "niccoreyes",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["chat", "ai", "development"],
+    "description": "Check and answer your T3 Code threads from the Quick Access Menu. Does nothing while the panel is closed.",
+    "image": ""
+  }
+}
